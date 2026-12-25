@@ -475,18 +475,28 @@ app.get('/api/data/leads', ...requireUser, asyncRoute(async (req, res) => {
 /**
  * Send scraped leads to Pulse Flow as a new lead list.
  *
- * The user's own Firebase ID token is forwarded (same Firebase project on
- * both platforms), so Pulse Flow writes into that user's workspace — no
- * shared secret and no cross-database writes. Pulse Flow maps the fields,
- * dedupes, and returns counts. Requires PULSE_FLOW_API_URL on this service.
+ * IMPORTANT: ZeusScrape and Pulse Flow are on DIFFERENT Firebase projects,
+ * so the user's ZeusScrape ID token cannot verify in Pulse Flow. Instead,
+ * this backend (which has verified the token and the email via
+ * `requireUser`) calls Pulse Flow's import endpoint server-to-server with:
+ *  - header `X-Zeusscrape-Secret` = ZEUSSCRAPE_IMPORT_SECRET (same value on
+ *    both Railway services), and
+ *  - `targetEmail` = the verified email of the signed-in user.
+ * Pulse Flow resolves that email to its own Firebase uid and imports into
+ * that workspace. The user must have a Pulse Flow account with the same
+ * email. Requires PULSE_FLOW_API_URL + ZEUSSCRAPE_IMPORT_SECRET here.
  * Body: { listName?, excludeClosed?, deduplicate?, excludePreviouslyContacted?, leads? }
  * If `leads` is omitted, all leads currently stored for the user are sent.
  */
+const ZEUSSCRAPE_IMPORT_SECRET = (process.env.ZEUSSCRAPE_IMPORT_SECRET || '').trim();
 app.post('/api/data/leads/send-to-pulseflow', ...requireUser, asyncRoute(async (req, res) => {
   if (!PULSE_FLOW_API_URL) {
     return res.status(503).json({ error: 'PULSE_FLOW_API_URL is not configured on the ZeusScrape backend.' });
   }
-  const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1] || '';
+  if (!ZEUSSCRAPE_IMPORT_SECRET) {
+    return res.status(503).json({ error: 'ZEUSSCRAPE_IMPORT_SECRET is not configured on the ZeusScrape backend.' });
+  }
+  const targetEmail = String(req.appUser!.email || '').trim().toLowerCase();
   const provided = Array.isArray(req.body?.leads) ? req.body.leads : await loadLeads(req.appUser!.uid);
   if (!provided.length) return res.status(400).json({ error: 'No leads to send.' });
 
@@ -499,9 +509,10 @@ app.post('/api/data/leads/send-to-pulseflow', ...requireUser, asyncRoute(async (
     const batch = provided.slice(offset, offset + PULSE_FLOW_IMPORT_BATCH);
     const upstream = await fetch(`${PULSE_FLOW_API_URL}/api/leads/import-scraped`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Firebase-ID-Token': token },
+      headers: { 'Content-Type': 'application/json', 'X-Zeusscrape-Secret': ZEUSSCRAPE_IMPORT_SECRET },
       body: JSON.stringify({
         leads: batch,
+        targetEmail,
         listName: offset === 0 ? listName : `${listName} (part ${Math.floor(offset / PULSE_FLOW_IMPORT_BATCH) + 1})`,
         fileName: 'zeusscrape-session',
         excludeClosed: req.body?.excludeClosed !== false,
@@ -511,7 +522,7 @@ app.post('/api/data/leads/send-to-pulseflow', ...requireUser, asyncRoute(async (
     });
     const payload = await upstream.json().catch(() => ({} as Record<string, unknown>));
     if (!upstream.ok) {
-      return res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
+      return res.status(502).json({
         error: typeof payload.error === 'string' ? payload.error : `Pulse Flow import failed (${upstream.status}).`,
       });
     }
