@@ -24,6 +24,10 @@ const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID ||
 const MAX_JOB_KEYWORDS = 100;
 const MAX_INITIAL_LEADS = 5000;
 const MAX_LIST_LIMIT = 5000;
+// Pulse Flow (separate Railway service) lead import. Set PULSE_FLOW_API_URL
+// to the Pulse Flow backend origin, e.g. https://your-pulse-flow.up.railway.app
+const PULSE_FLOW_API_URL = (process.env.PULSE_FLOW_API_URL || '').replace(/\/+$/, '');
+const PULSE_FLOW_IMPORT_BATCH = 1000;
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required. Add a Railway PostgreSQL service and expose its DATABASE_URL.');
 if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is required for secure Firebase ID-token verification.');
@@ -467,6 +471,57 @@ app.get('/api/data/leads', ...requireUser, asyncRoute(async (req, res) => {
   const limit = Number(req.query.limit || MAX_LIST_LIMIT);
   res.setHeader('Cache-Control', 'no-store');
   res.json({ leads: await loadLeads(req.appUser!.uid, Number.isFinite(limit) ? limit : MAX_LIST_LIMIT) });
+}));
+/**
+ * Send scraped leads to Pulse Flow as a new lead list.
+ *
+ * The user's own Firebase ID token is forwarded (same Firebase project on
+ * both platforms), so Pulse Flow writes into that user's workspace — no
+ * shared secret and no cross-database writes. Pulse Flow maps the fields,
+ * dedupes, and returns counts. Requires PULSE_FLOW_API_URL on this service.
+ * Body: { listName?, excludeClosed?, deduplicate?, excludePreviouslyContacted?, leads? }
+ * If `leads` is omitted, all leads currently stored for the user are sent.
+ */
+app.post('/api/data/leads/send-to-pulseflow', ...requireUser, asyncRoute(async (req, res) => {
+  if (!PULSE_FLOW_API_URL) {
+    return res.status(503).json({ error: 'PULSE_FLOW_API_URL is not configured on the ZeusScrape backend.' });
+  }
+  const token = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1] || '';
+  const provided = Array.isArray(req.body?.leads) ? req.body.leads : await loadLeads(req.appUser!.uid);
+  if (!provided.length) return res.status(400).json({ error: 'No leads to send.' });
+
+  const listName = typeof req.body?.listName === 'string' && req.body.listName.trim()
+    ? req.body.listName.trim().slice(0, 200)
+    : `ZeusScrape ${new Date().toISOString().slice(0, 10)}`;
+  const totals = { imported: 0, excludedClosed: 0, excludedDuplicates: 0, excludedPreviouslyContacted: 0 };
+  let listId = '';
+  for (let offset = 0; offset < provided.length; offset += PULSE_FLOW_IMPORT_BATCH) {
+    const batch = provided.slice(offset, offset + PULSE_FLOW_IMPORT_BATCH);
+    const upstream = await fetch(`${PULSE_FLOW_API_URL}/api/leads/import-scraped`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Firebase-ID-Token': token },
+      body: JSON.stringify({
+        leads: batch,
+        listName: offset === 0 ? listName : `${listName} (part ${Math.floor(offset / PULSE_FLOW_IMPORT_BATCH) + 1})`,
+        fileName: 'zeusscrape-session',
+        excludeClosed: req.body?.excludeClosed !== false,
+        deduplicate: req.body?.deduplicate !== false,
+        excludePreviouslyContacted: req.body?.excludePreviouslyContacted === true,
+      }),
+    });
+    const payload = await upstream.json().catch(() => ({} as Record<string, unknown>));
+    if (!upstream.ok) {
+      return res.status(upstream.status === 401 || upstream.status === 403 ? 502 : upstream.status).json({
+        error: typeof payload.error === 'string' ? payload.error : `Pulse Flow import failed (${upstream.status}).`,
+      });
+    }
+    if (!listId && typeof payload.listId === 'string') listId = payload.listId;
+    totals.imported += Number(payload.imported || 0);
+    totals.excludedClosed += Number(payload.excludedClosed || 0);
+    totals.excludedDuplicates += Number(payload.excludedDuplicates || 0);
+    totals.excludedPreviouslyContacted += Number(payload.excludedPreviouslyContacted || 0);
+  }
+  res.json({ ok: true, listId, listName, sent: provided.length, ...totals });
 }));
 app.put('/api/data/leads', ...requireUser, asyncRoute(async (req, res) => {
   const leads = req.body?.leads;
