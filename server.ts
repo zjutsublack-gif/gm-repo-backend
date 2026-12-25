@@ -231,6 +231,11 @@ async function saveLeads(uid: string, leads: ScrapedLead[]) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // The workspace mirrors exactly the array the caller last sent. Without
+    // this delete, rows removed by Clear (or by a fresh panel scrape that
+    // sends only its own leads) stayed in PostgreSQL forever and kept
+    // reappearing in the table and in MCP results.
+    await client.query('DELETE FROM scrape_leads WHERE uid=$1', [uid]);
     for (let offset = 0; offset < leads.length; offset += 100) {
       const batch = leads.slice(offset, offset + 100);
       if (!batch.length) continue;
@@ -402,8 +407,10 @@ async function processQueue() {
     if (control.stopped || !result.completed) {
       await updateJobStatus(id, 'stopped');
     } else {
+      let jobLeadCount = 0;
       if (job.mode === 'scrape') {
         const jobLeads = leadsAddedByJob(finalLeads, startingLeads);
+        jobLeadCount = jobLeads.length;
         if (jobLeads.length) {
           await archiveCompletedJob(job.uid, id, job.keywords || [], jobLeads, jobLeads.length);
         } else {
@@ -414,7 +421,10 @@ async function processQueue() {
           );
         }
       }
-      await updateProgress({ keywordIndex: job.keywords.length, totalKeywords: job.keywords.length, currentKeyword: '', gridIndex: 0, totalGrids: 1, currentPage: 0, message: `Completed. ${finalLeads.length.toLocaleString()} unique leads are saved in PostgreSQL.`, phase: 'idle' });
+      const completionMessage = job.mode === 'scrape'
+        ? `Completed. This job added ${jobLeadCount.toLocaleString()} new unique leads (${finalLeads.length.toLocaleString()} total in workspace). Call list_scraped_leads with jobId "${id}" to fetch this job's leads.`
+        : `Completed. ${finalLeads.length.toLocaleString()} unique leads are saved in PostgreSQL.`;
+      await updateProgress({ keywordIndex: job.keywords.length, totalKeywords: job.keywords.length, currentKeyword: '', gridIndex: 0, totalGrids: 1, currentPage: 0, message: completionMessage, phase: 'idle' });
       await updateJobStatus(id, 'completed');
     }
   } catch (error) {
@@ -596,13 +606,38 @@ async function buildMcpServer(owner: { uid: string; email: string; role: string 
   );
   server.tool(
     'list_scraped_leads',
-    'List saved leads from the owner account. Results are returned from PostgreSQL and can be filtered by a text query.',
-    { query: z.string().optional(), limit: z.number().int().min(1).max(500).optional() },
-    async ({ query, limit }) => {
-      const leads = await loadLeads(owner.uid, query?.trim() ? MAX_LIST_LIMIT : (limit || 100));
+    'List saved leads from the owner account. Pass jobId (from start_google_maps_scrape) to get exactly the leads that job added, or a text query to search all saved leads. count is always the total number of matching leads; leads is the first page.',
+    { jobId: z.string().uuid().optional(), query: z.string().optional(), limit: z.number().int().min(1).max(500).optional() },
+    async ({ jobId, query, limit }) => {
+      const pageSize = limit || 100;
+      if (jobId) {
+        const job = await getJob(owner.uid, jobId);
+        if (!job) return { content: [{ type: 'text', text: JSON.stringify({ error: 'Job not found.' }) }], isError: true };
+        if (job.mode === 'scrape') {
+          // Prefer the archived History file for this job: it holds exactly
+          // the leads the job added, even if the workspace was cleared or a
+          // newer scrape has since replaced it.
+          const { rows } = await pool.query('SELECT data FROM scrape_sessions WHERE uid=$1 AND id=$2', [owner.uid, `job-${jobId}`]);
+          const archived = Array.isArray(rows[0]?.data?.leads) ? rows[0].data.leads as ScrapedLead[] : null;
+          if (archived) {
+            const q = query?.trim().toLowerCase();
+            const filtered = q ? archived.filter((lead) => JSON.stringify(lead).toLowerCase().includes(q)) : archived;
+            return { content: [{ type: 'text', text: JSON.stringify({ jobId, status: job.status, count: filtered.length, returned: Math.min(pageSize, filtered.length), leads: filtered.slice(0, pageSize) }) }] };
+          }
+        }
+        // Job still running (or enrich mode): fall back to workspace leads
+        // belonging to this job's keywords.
+        const jobKeywords = new Set((Array.isArray(job.keywords) ? job.keywords : []).map((keyword: string) => String(keyword).trim().toLowerCase()));
+        const leads = await loadLeads(owner.uid, MAX_LIST_LIMIT);
+        const byJob = jobKeywords.size ? leads.filter((lead) => jobKeywords.has(String(lead.keyword || '').trim().toLowerCase())) : leads;
+        const q = query?.trim().toLowerCase();
+        const filtered = q ? byJob.filter((lead) => JSON.stringify(lead).toLowerCase().includes(q)) : byJob;
+        return { content: [{ type: 'text', text: JSON.stringify({ jobId, status: job.status, count: filtered.length, returned: Math.min(pageSize, filtered.length), leads: filtered.slice(0, pageSize) }) }] };
+      }
+      const leads = await loadLeads(owner.uid, query?.trim() ? MAX_LIST_LIMIT : pageSize);
       const q = query?.trim().toLowerCase();
       const filtered = q ? leads.filter((lead) => JSON.stringify(lead).toLowerCase().includes(q)) : leads;
-      return { content: [{ type: 'text', text: JSON.stringify({ count: filtered.length, leads: filtered.slice(0, limit || 100) }) }] };
+      return { content: [{ type: 'text', text: JSON.stringify({ count: filtered.length, returned: Math.min(pageSize, filtered.length), leads: filtered.slice(0, pageSize) }) }] };
     },
   );
   server.tool(
