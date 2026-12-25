@@ -291,7 +291,16 @@ async function updateJobStatus(id: string, status: string, extra: Record<string,
   await pool.query('UPDATE scrape_jobs SET status=$2, updated_at=NOW(), error=$3 WHERE id=$1', [id, status, extra.error || null]);
 }
 
-async function archiveCompletedJob(uid: string, jobId: string, keywords: string[], leads: ScrapedLead[], previousLeadCount: number) {
+// A History file must contain only the leads this job actually added. Leads
+// that were already in the shared workspace before the job started (e.g. an
+// earlier "dentist in houston" scrape) belong to their own earlier files and
+// must not be merged into the new job's file (e.g. "plumber in houston").
+function leadsAddedByJob(allLeads: ScrapedLead[], startingLeads: ScrapedLead[]): ScrapedLead[] {
+  const startingKeys = new Set(startingLeads.map((lead) => getLeadUniqueKey(lead)));
+  return allLeads.filter((lead) => !startingKeys.has(getLeadUniqueKey(lead)));
+}
+
+async function archiveCompletedJob(uid: string, jobId: string, keywords: string[], leads: ScrapedLead[], addedLeadCount: number) {
   if (!leads.length) return;
   const emailsFound = leads.filter((lead) => !!lead.email1 || !!lead.email2).length;
   const phonesFound = leads.filter((lead) => !!lead.phoneStandardFormat || !!lead.phone).length;
@@ -329,7 +338,7 @@ async function archiveCompletedJob(uid: string, jobId: string, keywords: string[
     "UPDATE scrape_jobs SET stats_applied_at=NOW() WHERE id=$1 AND stats_applied_at IS NULL RETURNING id", [jobId],
   );
   if (applied.rowCount) {
-    const addedLeads = Math.max(0, leads.length - previousLeadCount);
+    const addedLeads = Math.max(0, addedLeadCount);
     try {
       await firestore.collection('users').doc(uid).update({
         totalScrapes: FieldValue.increment(1),
@@ -393,7 +402,18 @@ async function processQueue() {
     if (control.stopped || !result.completed) {
       await updateJobStatus(id, 'stopped');
     } else {
-      if (job.mode === 'scrape') await archiveCompletedJob(job.uid, id, job.keywords || [], finalLeads, startingLeads.length);
+      if (job.mode === 'scrape') {
+        const jobLeads = leadsAddedByJob(finalLeads, startingLeads);
+        if (jobLeads.length) {
+          await archiveCompletedJob(job.uid, id, job.keywords || [], jobLeads, jobLeads.length);
+        } else {
+          // Job found no new leads (all duplicates of existing workspace
+          // leads): still count the completed scrape, but create no file.
+          await pool.query(
+            "UPDATE scrape_jobs SET stats_applied_at=NOW() WHERE id=$1 AND stats_applied_at IS NULL", [id],
+          );
+        }
+      }
       await updateProgress({ keywordIndex: job.keywords.length, totalKeywords: job.keywords.length, currentKeyword: '', gridIndex: 0, totalGrids: 1, currentPage: 0, message: `Completed. ${finalLeads.length.toLocaleString()} unique leads are saved in PostgreSQL.`, phase: 'idle' });
       await updateJobStatus(id, 'completed');
     }
