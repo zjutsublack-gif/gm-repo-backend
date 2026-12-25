@@ -127,6 +127,62 @@ async function getUserProfile(uid: string) {
   return snapshot.exists ? snapshot.data() as Record<string, any> : null;
 }
 
+function normalizedSessionKeywords(keywords: unknown): string {
+  if (!Array.isArray(keywords)) return '';
+  return [...new Set(keywords.map((keyword) => String(keyword).trim().toLowerCase()).filter(Boolean))].sort().join('|');
+}
+
+// Same scrape saved twice (backend auto-archive + frontend Clear button, or
+// repeated retries): same keywords + same lead count within a short window.
+function isDuplicateSessionRow(
+  existing: { id: string; created_at: number; data: any },
+  candidate: { id: string; createdAt: number; keywords: unknown; uniqueLeads: number },
+): boolean {
+  if (existing.id === candidate.id) return false;
+  if (Math.abs(Number(existing.created_at) - Number(candidate.createdAt)) > 10 * 60 * 1000) return false;
+  const existingKey = normalizedSessionKeywords(existing.data?.keywords);
+  if (!existingKey || existingKey !== normalizedSessionKeywords(candidate.keywords)) return false;
+  return Number(existing.data?.uniqueLeads ?? existing.data?.totalLeads ?? -1) === Number(candidate.uniqueLeads);
+}
+
+async function findDuplicateSession(uid: string, candidate: { id: string; createdAt: number; keywords: unknown; uniqueLeads: number }) {
+  const { rows } = await pool.query(
+    'SELECT id, created_at, data FROM scrape_sessions WHERE uid=$1 AND created_at BETWEEN $2 AND $3',
+    [uid, Number(candidate.createdAt) - 10 * 60 * 1000, Number(candidate.createdAt) + 10 * 60 * 1000],
+  );
+  return rows.find((row) => isDuplicateSessionRow(row, candidate)) || null;
+}
+
+// One-time cleanup for rows duplicated before dedupe existed: keep the oldest
+// row of each duplicate group, delete the newer copies.
+async function cleanupDuplicateSessions() {
+  const { rows } = await pool.query(
+    'SELECT uid, id, created_at, data FROM scrape_sessions ORDER BY uid, created_at ASC',
+  );
+  const keptByUser = new Map<string, typeof rows>();
+  let removed = 0;
+  for (const row of rows) {
+    const kept = keptByUser.get(row.uid) || [];
+    const candidate = {
+      id: String(row.id),
+      createdAt: Number(row.created_at),
+      keywords: row.data?.keywords,
+      uniqueLeads: Number(row.data?.uniqueLeads ?? row.data?.totalLeads ?? -1),
+    };
+    if (kept.some((keptRow) => isDuplicateSessionRow(keptRow, candidate))) {
+      await pool.query('DELETE FROM scrape_sessions WHERE uid=$1 AND id=$2', [row.uid, row.id]);
+      removed += 1;
+      try {
+        await firestore.collection('users').doc(row.uid).collection('sessions').doc(String(row.id)).delete();
+      } catch { /* Firestore summary cleanup is best effort */ }
+    } else {
+      kept.push(row);
+      keptByUser.set(row.uid, kept);
+    }
+  }
+  if (removed) console.log(`Removed ${removed} duplicate history session(s).`);
+}
+
 async function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const match = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: 'Firebase ID token required.' });
@@ -401,6 +457,14 @@ app.get('/api/data/sessions', ...requireUser, asyncRoute(async (req, res) => {
 app.put('/api/data/sessions/:id', ...requireUser, asyncRoute(async (req, res) => {
   const session = req.body?.session;
   if (!session || typeof session !== 'object' || session.id !== req.params.id || !Array.isArray(session.leads)) return res.status(400).json({ error: 'A matching session object is required.' });
+  const candidate = {
+    id: String(session.id),
+    createdAt: Number(session.createdAt || Date.now()),
+    keywords: session.keywords,
+    uniqueLeads: Number(session.uniqueLeads ?? session.totalLeads ?? session.leads.length),
+  };
+  const duplicate = await findDuplicateSession(req.appUser!.uid, candidate);
+  if (duplicate) return res.json({ ok: true, deduplicated: true, existingId: duplicate.id });
   await pool.query(
     `INSERT INTO scrape_sessions(uid,id,created_at,note,data) VALUES($1,$2,$3,$4,$5::jsonb)
      ON CONFLICT(uid,id) DO UPDATE SET created_at=EXCLUDED.created_at,note=EXCLUDED.note,data=EXCLUDED.data,updated_at=NOW()`,
@@ -409,8 +473,12 @@ app.put('/api/data/sessions/:id', ...requireUser, asyncRoute(async (req, res) =>
   res.json({ ok: true });
 }));
 app.delete('/api/data/sessions/:id', ...requireUser, asyncRoute(async (req, res) => {
-  await pool.query('DELETE FROM scrape_sessions WHERE uid=$1 AND id=$2', [req.appUser!.uid, req.params.id]);
-  res.json({ ok: true });
+  const { rowCount } = await pool.query('DELETE FROM scrape_sessions WHERE uid=$1 AND id=$2', [req.appUser!.uid, req.params.id]);
+  try {
+    await firestore.collection('users').doc(req.appUser!.uid).collection('sessions').doc(String(req.params.id)).delete();
+  } catch (error) { console.warn('Unable to delete Firebase session summary:', error); }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, deleted: rowCount ? 1 : 0 });
 }));
 
 app.post('/api/jobs', ...requireUser, asyncRoute(async (req, res) => {
@@ -563,6 +631,7 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 async function main() {
   await initializeDatabase();
+  await cleanupDuplicateSessions().catch((error) => console.warn('Duplicate session cleanup failed:', error));
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ZeusScrape backend listening on 0.0.0.0:${PORT}`);
     if (!process.env.MCP_API_KEY) console.warn('MCP_API_KEY is not set; /mcp access remains disabled.');
