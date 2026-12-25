@@ -16,6 +16,7 @@ import {
   type ScrapeProgressUpdate,
   type ScraperSettings,
 } from './runner.ts';
+import { parseFirebaseServiceAccount } from './serviceAccount.ts';
 
 const PORT = Number(process.env.PORT || 4000);
 const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID ||
@@ -27,7 +28,7 @@ const MAX_LIST_LIMIT = 5000;
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required. Add a Railway PostgreSQL service and expose its DATABASE_URL.');
 if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is required for secure Firebase ID-token verification.');
 
-const parsedServiceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON.replace(/\\n/g, '\n'));
+const parsedServiceAccount = parseFirebaseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
 const firebaseApp = getApps()[0] || initializeApp({ credential: cert(parsedServiceAccount) });
 const firebaseAuth = getAuth(firebaseApp);
 const firestore = getFirestore(firebaseApp, FIRESTORE_DATABASE_ID);
