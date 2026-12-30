@@ -28,6 +28,10 @@ const MAX_LIST_LIMIT = 5000;
 // to the Pulse Flow backend origin, e.g. https://your-pulse-flow.up.railway.app
 const PULSE_FLOW_API_URL = (process.env.PULSE_FLOW_API_URL || '').replace(/\/+$/, '');
 const PULSE_FLOW_IMPORT_BATCH = 1000;
+// The separate Yelp Scraper Railway service. Keep its shared key server-side.
+const YELP_SCRAPER_URL = (process.env.YELP_SCRAPER_URL || '').replace(/\/+$/, '');
+const YELP_SCRAPER_API_KEY = (process.env.YELP_SCRAPER_API_KEY || '').trim();
+const MAX_YELP_SEARCH_PAGES = 5;
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required. Add a Railway PostgreSQL service and expose its DATABASE_URL.');
 if (!process.env.FIREBASE_SERVICE_ACCOUNT_JSON) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is required for secure Firebase ID-token verification.');
@@ -466,6 +470,61 @@ app.get('/api/health', async (_req, res) => {
   try { await pool.query('SELECT 1'); res.json({ ok: true, database: 'connected', timestamp: Date.now() }); }
   catch { res.status(503).json({ ok: false, database: 'unavailable' }); }
 });
+
+// Authenticated server-to-server proxy to the separate Yelp scraper service.
+// A single query is capped at five 10-result pages; the client fetches pages sequentially.
+app.get('/api/yelp/search', ...requireUser, asyncRoute(async (req, res) => {
+  if (!YELP_SCRAPER_URL || !YELP_SCRAPER_API_KEY) {
+    return res.status(503).json({ error: 'Yelp scraper is not configured on the backend.' });
+  }
+
+  const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 200) : '';
+  const location = typeof req.query.location === 'string' ? req.query.location.trim().slice(0, 200) : '';
+  const category = typeof req.query.category === 'string' ? req.query.category.trim().slice(0, 100) : '';
+  const page = Number(req.query.page ?? 1);
+  const sortBy = typeof req.query.sort_by === 'string' ? req.query.sort_by : 'recommended';
+  if ((!query && !category) || !location) {
+    return res.status(400).json({ error: 'Provide a search query or category and a location.' });
+  }
+  if (!Number.isInteger(page) || page < 1 || page > MAX_YELP_SEARCH_PAGES) {
+    return res.status(400).json({ error: `Page must be between 1 and ${MAX_YELP_SEARCH_PAGES}.` });
+  }
+  if (!['recommended', 'highest_rated', 'most_reviewed'].includes(sortBy)) {
+    return res.status(400).json({ error: 'sort_by must be recommended, highest_rated, or most_reviewed.' });
+  }
+
+  const upstreamUrl = new URL('/search', `${YELP_SCRAPER_URL}/`);
+  if (query) upstreamUrl.searchParams.set('query', query);
+  if (category) upstreamUrl.searchParams.set('category', category);
+  upstreamUrl.searchParams.set('location', location);
+  upstreamUrl.searchParams.set('page', String(page));
+  upstreamUrl.searchParams.set('sort_by', sortBy);
+
+  try {
+    const upstream = await fetch(upstreamUrl, {
+      headers: { Accept: 'application/json', 'X-API-Key': YELP_SCRAPER_API_KEY },
+      signal: AbortSignal.timeout(90_000),
+    });
+    const payload = await upstream.json().catch(() => null) as Record<string, any> | null;
+    if (!upstream.ok) {
+      const status = upstream.status === 429 ? 429 : 502;
+      const message = upstream.status === 401 || upstream.status === 403
+        ? 'Yelp scraper credentials were rejected; check backend configuration.'
+        : typeof payload?.error === 'string' ? payload.error : `Yelp search failed (${upstream.status}).`;
+      return res.status(status).json({ error: message });
+    }
+    if (!payload || !Array.isArray(payload.results)) {
+      return res.status(502).json({ error: 'Yelp scraper returned an unexpected response.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(payload);
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return res.status(timedOut ? 504 : 502).json({
+      error: timedOut ? 'Yelp search timed out. Try again later.' : 'Could not reach the Yelp scraper service.',
+    });
+  }
+}));
 
 app.get('/api/data/leads', ...requireUser, asyncRoute(async (req, res) => {
   const limit = Number(req.query.limit || MAX_LIST_LIMIT);
